@@ -6,3 +6,8 @@ build/
 avp_env/
 __pycache__/
 *.pyc
+
+# Build artifacts
+/humanoid_test/build/
+/humanoid_test/install/
+/humanoid_test/log/

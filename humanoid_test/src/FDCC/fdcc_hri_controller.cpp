@@ -21,7 +21,7 @@
 #include "fdcc_hri_controller.h"
 
 #include <pinocchio/fwd.hpp>
-#include <pinocchio/parsers/mjcf.hpp>
+#include <pinocchio/parsers/urdf.hpp>
 #include <pinocchio/algorithm/kinematics.hpp>
 #include <pinocchio/algorithm/frames.hpp>
 #include <pinocchio/algorithm/jacobian.hpp>
@@ -41,6 +41,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <chrono>
 
 #include "HYYRobotInterface.h"
 
@@ -48,8 +49,11 @@ using namespace HYYRobotBase;
 
 namespace fdcc
 {
+    // 左右腕六维力传感器低通滤波器
+    static TIIRFilters ft_filter_left;
+    static TIIRFilters ft_filter_right;
 
-    const std::string FDCC_MJCF_PATH = "/home/robot/Downloads/wheeled_humanoid_robot/robot.xml";
+    const std::string FDCC_URDF_PATH = "/home/robot/Downloads/urdf_hyy/urdf/urdf_hyy.urdf";
     const std::string LEFT_EE_FRAME_NAME = "ee_left";
     const std::string RIGHT_EE_FRAME_NAME = "ee_right";
 
@@ -82,7 +86,7 @@ namespace fdcc
     {
         try
         {
-            pinocchio::mjcf::buildModel(FDCC_MJCF_PATH, model);
+            pinocchio::urdf::buildModel(FDCC_URDF_PATH, model);
         }
         catch (const std::exception &e)
         {
@@ -276,47 +280,6 @@ namespace fdcc
     }
 
     // ============================================================================
-    // 实验数据记录
-    // ============================================================================
-    void saveLogCSV(const std::string &path, const std::vector<FDCCLogRow> &log)
-    {
-        std::ofstream ofs(path);
-        if (!ofs.is_open())
-        {
-            std::cerr << "Cannot open log file: " << path << std::endl;
-            return;
-        }
-
-        ofs << "time,left_Fx,left_Fy,left_Fz,left_Mx,left_My,left_Mz,"
-               "right_Fx,right_Fy,right_Fz,right_Mx,right_My,right_Mz,"
-               "left_dx,left_dy,left_dz,right_dx,right_dy,right_dz,"
-               "left_position_error,right_position_error,left_rotation_error,right_rotation_error\n";
-
-        for (const auto &row : log)
-        {
-            ofs << row.t;
-
-            for (int i = 0; i < 6; ++i)
-                ofs << ',' << row.F_left_sensor_local[i];
-
-            for (int i = 0; i < 6; ++i)
-                ofs << ',' << row.F_right_sensor_local[i];
-
-            for (int i = 0; i < 3; ++i)
-                ofs << ',' << row.left_disp_local[i];
-
-            for (int i = 0; i < 3; ++i)
-                ofs << ',' << row.right_disp_local[i];
-
-            ofs << ',' << row.left_pos_error
-                << ',' << row.right_pos_error
-                << ',' << row.left_rot_error
-                << ',' << row.right_rot_error
-                << '\n';
-        }
-    }
-
-    // ============================================================================
     // 2. Common FDCC system layer -- initialize once, use for all experiments
     // ============================================================================
     int initFDCC(FDCCContext &sys)
@@ -331,7 +294,7 @@ namespace fdcc
         const char *left_arm = get_name_robot_device(device_name, 0);
         const char *right_arm = get_name_robot_device(device_name, 1);
         const char *torso_arm = get_name_robot_device(device_name, 2);
-        sys.groups = RobotGroups{torso_arm, left_arm, right_arm, 0};
+        sys.groups = RobotGroups{torso_arm, left_arm, right_arm};
         sys.dt = get_control_cycle(device_name);
 
         // 检查HYY控制组及控制周期
@@ -397,8 +360,8 @@ namespace fdcc
 
         sys.q_nominal = sys.q_real;
 
-        sys.K_left.diagonal() << 100.0, 100.0, 100.0, 150.0, 150.0, 150.0;
-        sys.D_left.diagonal() << 20.0, 20.0, 20.0, 30.0, 30.0, 30.0;
+        sys.K_left.diagonal() << 80.0, 80.0, 80.0, 150.0, 150.0, 150.0;
+        sys.D_left.diagonal() << 18.0, 18.0, 18.0, 30.0, 30.0, 30.0;
         sys.K_right = sys.K_left;
         sys.D_right = sys.D_left;
 
@@ -407,8 +370,13 @@ namespace fdcc
         sys.K_F_right = sys.K_F_left;
         sys.D_F_right = sys.D_F_left;
 
-        sys.Kn17.diagonal() << 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2;
-        sys.Dn17.diagonal() << 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 1.5, 1.0, 0.8, 0.5, 2.0, 2.0, 2.0, 1.5, 1.0, 0.8, 0.5;
+        sys.Kn17.diagonal() << 0.2, 0.2, 0.2,  // 躯干
+            0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2, // 左臂
+            0.2, 0.2, 0.2, 0.2, 0.2, 0.2, 0.2; // 右臂
+
+        sys.Dn17.diagonal() << 1.5, 1.5, 1.5,  // 躯干
+            2.0, 2.0, 2.0, 1.5, 1.0, 0.8, 0.5, // 左臂
+            2.0, 2.0, 2.0, 1.5, 1.0, 0.8, 0.5; // 右臂
 
         for (int i = 0; i < 17; ++i)
         {
@@ -424,11 +392,49 @@ namespace fdcc
         sys.dF_filt_left.setZero();
         sys.dF_filt_right.setZero();
 
+        // 采集左右六维力传感器初始偏置
+        sys.F_bias_left.setZero();
+        sys.F_bias_right.setZero();
+
+        // 六维力传感器低通滤波
+        initTIIRFilters(&ft_filter_left, iirLPF, 30, 1.0 / sys.dt, 6);
+        initTIIRFilters(&ft_filter_right, iirLPF, 30, 1.0 / sys.dt, 6);
+
+        const int bias_samples = 500;
+
+        for (int k = 0; k < bias_samples; ++k)
+        {
+            double F_left[6] = {0};
+            double F_right[6] = {0};
+
+            GetSensorForce(LEFT_FT_SENSOR_NAME, F_left);
+            GetSensorForce(RIGHT_FT_SENSOR_NAME, F_right);
+            for (int i = 0; i < 6; ++i)
+            {
+                if (!std::isfinite(F_left[i]) || !std::isfinite(F_right[i]))
+                {
+                    std::cerr << "FDCC: invalid F/T sensor data." << std::endl;
+                    return -106;
+                }
+            }
+            for (int i = 0; i < 6; ++i)
+            {
+                sys.F_bias_left[i] += F_left[i];
+                sys.F_bias_right[i] += F_right[i];
+            }
+
+            usleep(1000);
+        }
+
+        sys.F_bias_left /= bias_samples;
+        sys.F_bias_right /= bias_samples;
+
         std::cout << "FDCC system initialized. dt =" << sys.dt << " s, groups: left = 0, right = 1, torso = 2." << std::endl;
         return 0;
     }
 
-    int fdccControlStep(FDCCContext &sys, const FDCCStepInput &in, FDCCStepOutput &out)
+    int fdccControlStep(FDCCContext &sys, const FDCCStepInput &in, FDCCStepOutput &out,
+                        bool initialize_force_pd)
     {
         // 读取真机当前关节状态
         double q_torso[3] = {0}, q_left[7] = {0}, q_right[7] = {0};
@@ -509,26 +515,45 @@ namespace fdcc
         const Vector6d F_imp_left = computeImpedanceWrenchWorld(out.xerr_left, dx_left, sys.K_left, sys.D_left, in.F_des_left);
         const Vector6d F_imp_right = computeImpedanceWrenchWorld(out.xerr_right, dx_right, sys.K_right, sys.D_right, in.F_des_right);
 
-        // 直接读取左右腕六维力/力矩传感器
-        // double F_left[6] = {0}, F_right[6] = {0};
-        // GetSensorForce(LEFT_FT_SENSOR_NAME, F_left);
-        // GetSensorForce(RIGHT_FT_SENSOR_NAME, F_right);
-        // for (int i = 0; i < 6; ++i)
-        // {
-        //     out.F_sensor_left_local[i] = F_left[i];
-        //     out.F_sensor_right_local[i] = F_right[i];
-        // }
-
-        out.F_sensor_left_local.setZero();
-        out.F_sensor_right_local.setZero();
-
-        if (sys.run_time >= 2.0 && sys.run_time < 6.0)
+        // 读取左右腕六维力/力矩传感器
+        double F_left[6] = {0}, F_right[6] = {0};
+        GetSensorForce(LEFT_FT_SENSOR_NAME, F_left);
+        GetSensorForce(RIGHT_FT_SENSOR_NAME, F_right);
+        for (int i = 0; i < 6; ++i)
         {
-            out.F_sensor_left_local[2] = -10.0;
+            if (!std::isfinite(F_left[i]) || !std::isfinite(F_right[i]))
+            {
+                std::cerr << "FDCC: invalid F/T sensor data." << std::endl;
+                return -106;
+            }
         }
-        else
+
+        // 1. 初始偏置补偿
+        for (int i = 0; i < 6; ++i)
         {
-            out.F_sensor_left_local.setZero();
+            F_left[i] -= sys.F_bias_left[i];
+            F_right[i] -= sys.F_bias_right[i];
+        }
+
+        // 2. IIR低通滤波（50 Hz）
+        IIRFilters(&ft_filter_left, F_left, F_left);
+        IIRFilters(&ft_filter_right, F_right, F_right);
+
+        // 3. 力/力矩死区处理
+        for (int i = 0; i < 6; ++i)
+        {
+            const double deadzone =
+                (i < 3) ? FORCE_DEADZONE : TORQUE_DEADZONE;
+
+            out.F_sensor_left_local[i] =
+                (std::abs(F_left[i]) < deadzone)
+                    ? 0.0
+                    : F_left[i];
+
+            out.F_sensor_right_local[i] =
+                (std::abs(F_right[i]) < deadzone)
+                    ? 0.0
+                    : F_right[i];
         }
 
         const Vector6d F_sensor_left_world = sensorWrenchLocalToWorldAligned(out.T_left, T_LEFT_EE_FT, out.F_sensor_left_local);
@@ -537,6 +562,15 @@ namespace fdcc
         // 合力：阻抗项 + 实测外力 + 期望力
         const Vector6d F_net_left = F_imp_left + F_sensor_left_world + in.F_des_left;
         const Vector6d F_net_right = F_imp_right + F_sensor_right_world + in.F_des_right;
+        // 首次接管时，用当前合力初始化PD历史状态，避免微分冲击
+        if (initialize_force_pd)
+        {
+            sys.F_net_prev_left = F_net_left;
+            sys.F_net_prev_right = F_net_right;
+
+            sys.dF_filt_left.setZero();
+            sys.dF_filt_right.setZero();
+        }
         const Vector6d F_ctrl_left_world = computeControlWrenchPD(F_net_left, sys.F_net_prev_left, sys.dF_filt_left, sys.dt, sys.K_F_left, sys.D_F_left, ALPHA_DF);
         const Vector6d F_ctrl_right_world = computeControlWrenchPD(F_net_right, sys.F_net_prev_right, sys.dF_filt_right, sys.dt, sys.K_F_right, sys.D_F_right, ALPHA_DF);
         sys.F_net_prev_left = F_net_left;
@@ -562,6 +596,8 @@ namespace fdcc
         const Vector17d ddq_null_active = -sys.Kn17 * (q_active - sys.q_nominal) - sys.Dn17 * dq_active + ddq_limit_active;
         const Vector17d ddq_active_final = ddq_task_active + N * ddq_null_active;
         const Vector17d dq_active_new = dq_active + ddq_active_final * sys.dt;
+
+        // =================================================
 
         Vector17d q_active_new = q_active;
         for (int i = 0; i < 17; ++i)
@@ -795,15 +831,15 @@ namespace fdcc
 
         q_test[idx.active_q_idx[3]] = 0.0 * M_PI / 180.0; // L1
         q_test[idx.active_q_idx[4]] = -90 * M_PI / 180.0; // L2
-        q_test[idx.active_q_idx[5]] = -90 * M_PI / 180.0; // L3
-        q_test[idx.active_q_idx[6]] = -90 * M_PI / 180.0; // L4
+        q_test[idx.active_q_idx[5]] = 90 * M_PI / 180.0;  // L3
+        q_test[idx.active_q_idx[6]] = 90 * M_PI / 180.0;  // L4
         q_test[idx.active_q_idx[7]] = 0.0 * M_PI / 180.0; // L5
         q_test[idx.active_q_idx[8]] = 0.0 * M_PI / 180.0; // L6
         q_test[idx.active_q_idx[9]] = 0.0 * M_PI / 180.0; // L7
 
         q_test[idx.active_q_idx[10]] = 0.0 * M_PI / 180.0; // R1
-        q_test[idx.active_q_idx[11]] = 90 * M_PI / 180.0;  // R2
-        q_test[idx.active_q_idx[12]] = 90 * M_PI / 180.0;  // R3
+        q_test[idx.active_q_idx[11]] = -90 * M_PI / 180.0; // R2
+        q_test[idx.active_q_idx[12]] = -90 * M_PI / 180.0; // R3
         q_test[idx.active_q_idx[13]] = 90 * M_PI / 180.0;  // R4
         q_test[idx.active_q_idx[14]] = 0.0 * M_PI / 180.0; // R5
         q_test[idx.active_q_idx[15]] = 0.0 * M_PI / 180.0; // R6
@@ -973,7 +1009,7 @@ namespace fdcc
     // 4. Experiment-specific layer
     //    Future experiments should mainly add/modify functions in this section.
     // ============================================================================
-    int runExperiment1_1(FDCCContext &sys, const std::string &csv_path)
+    int runExperiment1_1(FDCCContext &sys)
     {
         FDCCStepInput input;
         input.T_world_base = pinocchio::SE3::Identity(); // Experiment 1-1: fixed base. PSG experiments update this every cycle.
@@ -986,52 +1022,437 @@ namespace fdcc
         input.Td_right = T_right_0;
         input.F_des_left.setZero();
         input.F_des_right.setZero();
+        // 左臂施加沿工具坐标系 +Z 方向的 3N 期望力
+        input.F_des_right.head<3>() =
+            3.0 * T_right_0.rotation().col(2).normalized();
 
-        RTimer timer;
-        initUserTimer(&timer, 1, 1);
-
-        std::vector<FDCCLogRow> log;
-        log.reserve(20000);
+        auto timer = CreateUserTimer();
         int experiment_ret = 0;
 
+        // 实验最长运行60秒
+        const auto start_time = std::chrono::steady_clock::now();
+        constexpr double MAX_EXPERIMENT_TIME = 60.0;
+        double last_print = -1.0;
+        const Vector3d nL = T_left_0.rotation().col(2).normalized();
+        const Vector3d nR = T_right_0.rotation().col(2).normalized();
         while (robot_ok())
         {
-            userTimer(&timer);
+            timer->Wait();
+            // 实验运行满60秒后自动退出
+            const double elapsed_time =
+                std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - start_time)
+                    .count();
+
+            if (elapsed_time >= MAX_EXPERIMENT_TIME)
+            {
+                std::cout << "FDCC experiment completed: 60 seconds."
+                          << std::endl;
+                break;
+            }
             sys.run_time += sys.dt;
+
+            // FDCC控制
             FDCCStepOutput output;
             const int ret = fdccControlStep(sys, input, output);
+            // 每0.5秒打印一次法向力跟踪效果
+            if (elapsed_time - last_print >= 0.5)
+            {
+                const Vector6d FL = sensorWrenchLocalToWorldAligned(output.T_left, T_LEFT_EE_FT, output.F_sensor_left_local);
+                const Vector6d FR = sensorWrenchLocalToWorldAligned(output.T_right, T_RIGHT_EE_FT, output.F_sensor_right_local);
+
+                const double FdesL = input.F_des_left.head<3>().dot(nL);
+                const double FdesR = input.F_des_right.head<3>().dot(nR);
+                const double FactL = -FL.head<3>().dot(nL);
+                const double FactR = -FR.head<3>().dot(nR);
+
+                std::cout << "[FDCC] t=" << elapsed_time
+                          << " L: Fdes=" << FdesL << "N Fact=" << FactL << "N Err=" << FdesL - FactL << "N"
+                          << " | R: Fdes=" << FdesR << "N Fact=" << FactR << "N Err=" << FdesR - FactR << "N"
+                          << std::endl;
+
+                last_print = elapsed_time;
+            }
             if (ret != 0)
             {
                 experiment_ret = ret;
                 break;
             }
 
-            FDCCLogRow row;
-            row.t = sys.run_time;
-            row.F_left_sensor_local = output.F_sensor_left_local;
-            row.F_right_sensor_local = output.F_sensor_right_local;
-            row.left_disp_local = T_left_ref.rotation().transpose() * (output.T_left.translation() - T_left_ref.translation());
-            row.right_disp_local = T_right_ref.rotation().transpose() * (output.T_right.translation() - T_right_ref.translation());
-            row.left_pos_error = output.xerr_left.head<3>().norm();
-            row.right_pos_error = output.xerr_right.head<3>().norm();
-            row.left_rot_error = output.xerr_left.tail<3>().norm();
-            row.right_rot_error = output.xerr_right.tail<3>().norm();
-            log.push_back(row);
-        }
+            // 左右末端相对初始位姿的位移
+            const Vector3d left_disp_local =
+                T_left_ref.rotation().transpose() *
+                (output.T_left.translation() - T_left_ref.translation());
 
-        // 实验结束后统一保存本次实验数据
-        saveLogCSV(csv_path, log);
-        std::cout << "FDCC experiment 1-1 stopped. CSV saved to: " << csv_path << std::endl;
+            const Vector3d right_disp_local =
+                T_right_ref.rotation().transpose() *
+                (output.T_right.translation() - T_right_ref.translation());
+
+            // 实验数据：40个通道
+            double record[40];
+
+            // 时间
+            record[0] = sys.run_time;
+
+            // 左右六维力/力矩
+            std::copy(output.F_sensor_left_local.data(),
+                      output.F_sensor_left_local.data() + 6,
+                      record + 1);
+
+            std::copy(output.F_sensor_right_local.data(),
+                      output.F_sensor_right_local.data() + 6,
+                      record + 7);
+
+            // 左右末端位移
+            std::copy(left_disp_local.data(),
+                      left_disp_local.data() + 3,
+                      record + 13);
+
+            std::copy(right_disp_local.data(),
+                      right_disp_local.data() + 3,
+                      record + 16);
+
+            // 左右末端位置、姿态误差
+            record[19] = output.xerr_left.head<3>().norm();
+            record[20] = output.xerr_right.head<3>().norm();
+            record[21] = output.xerr_left.tail<3>().norm();
+            record[22] = output.xerr_right.tail<3>().norm();
+
+            // 关节角（rad）
+            for (int i = 0; i < 17; ++i)
+            {
+                record[23 + i] = sys.q_real[i];
+            }
+            // HYY SDK数据记录
+            RSaveDataFast1("fdcc_hri_exp1_1", 1, 10000, 40, record);
+        }
 
         return experiment_ret;
     }
+    // 五次多项式平滑函数
+    static double smoothStep5(double s)
+    {
+        s = std::clamp(s, 0.0, 1.0);
 
+        return s * s * s * (10.0 - 15.0 * s + 6.0 * s * s);
+    }
+    // XY平面正方形轨迹
+    // 起点：左下角
+    // 方向：逆时针
+    static Vector3d squareTrajectoryXY(double phase, double half_side)
+    {
+        const std::array<Eigen::Vector2d, 4> vertices = {
+            Eigen::Vector2d(-half_side, -half_side),
+            Eigen::Vector2d(half_side, -half_side),
+            Eigen::Vector2d(half_side, half_side),
+            Eigen::Vector2d(-half_side, half_side)};
+
+        phase = std::clamp(phase, 0.0, 1.0);
+
+        if (phase >= 1.0)
+            return Vector3d(-half_side, -half_side, 0.0);
+
+        const double progress = phase * 4.0;
+        const int edge = std::min(3, static_cast<int>(progress));
+        const double u = progress - edge;
+        const double s = smoothStep5(u);
+        const Eigen::Vector2d p =
+            (1.0 - s) * vertices[edge] +
+            s * vertices[(edge + 1) % 4];
+
+        return Vector3d(p.x(), p.y(), 0.0);
+    }
+
+    int runExperiment1_2(FDCCContext &sys)
+    {
+        // 实验2独立的笛卡尔阻抗参数
+        sys.K_left.diagonal() << 625, 625, 10, 150, 150, 150;
+        sys.K_right = sys.K_left;
+        sys.D_left.diagonal() << 50, 50, 150, 30, 30, 30;
+        sys.D_right = sys.D_left;
+
+        // 实验2独立的FDCC力控制PD参数
+        sys.K_F_left.diagonal() << 0.05, 0.05, 0.05, 0.05, 0.05, 0.05;
+        sys.K_F_right = sys.K_F_left;
+        sys.D_F_left.diagonal() << 0.002, 0.002, 0.002, 0.002, 0.002, 0.002;
+        sys.D_F_right = sys.D_F_left;
+
+        constexpr double CIRCLE_RADIUS = 0.05;
+        constexpr double SQUARE_HALF_SIDE = 0.05;
+        constexpr double CYCLE_TIME = 10.0;
+        constexpr int CYCLE_COUNT = 2;
+        constexpr double TRACK_TIME = CYCLE_TIME * CYCLE_COUNT;
+        constexpr double PI = 3.14159265358979323846;
+        constexpr double FZ_TARGET = 5.0;
+        constexpr double FORCE_RAMP_TIME = 2.0;
+        constexpr double FORCE_UNLOAD_TIME = 2.0;
+        constexpr double HOLD_TIME = 5.0;
+        constexpr double MAX_NORMAL_FORCE = 100.0;
+        constexpr double MAX_NORMAL_TRAVEL = 0.040;
+        constexpr double MAX_TRACK_ERROR = 0.030;
+        constexpr double TOTAL_TIME = TRACK_TIME + FORCE_UNLOAD_TIME + HOLD_TIME;
+
+        FDCCStepInput input;
+        input.T_world_base = pinocchio::SE3::Identity();
+        input.F_des_left.setZero();
+        input.F_des_right.setZero();
+
+        // 初始末端位姿及法向
+        const pinocchio::SE3 TL0 = fkineRelativeBase(sys.model, *sys.data, sys.qv, sys.idx.left_ee_frame_id);
+        const pinocchio::SE3 TR0 = fkineRelativeBase(sys.model, *sys.data, sys.qv, sys.idx.right_ee_frame_id);
+        const Vector3d nL = TL0.rotation().col(2).normalized();
+        const Vector3d nR = TR0.rotation().col(2).normalized();
+
+        // 左臂圆心、右臂正方形中心
+        pinocchio::SE3 TL_center = TL0;
+        pinocchio::SE3 TR_center = TR0;
+        TL_center.translation() -= TL0.rotation() * Vector3d(CIRCLE_RADIUS, 0, 0);
+        TR_center.translation() -= TR0.rotation() * Vector3d(-SQUARE_HALF_SIDE, -SQUARE_HALF_SIDE, 0);
+
+        double normal_offset_left = 0.0;
+        double normal_offset_right = 0.0;
+        double last_print = -1.0;
+        int experiment_ret = 0;
+        bool first_fdcc_cycle = true;
+
+        Eigen::VectorXd q_real_full = sys.qv;
+        auto timer = CreateUserTimer();
+        const auto start_time = std::chrono::steady_clock::now();
+        sys.run_time = 0.0;
+
+        std::cout << "[Exp2] Direct XY trajectory + 3N force tracking." << std::endl;
+
+        while (robot_ok())
+        {
+            timer->Wait();
+
+            const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time).count();
+            if (elapsed >= TOTAL_TIME)
+                break;
+            sys.run_time += sys.dt;
+
+            // 1. XY轨迹：30秒内完成3圈，之后保持起点
+            const double t = std::min(elapsed, TRACK_TIME);
+            const double theta = 2.0 * PI * t / CYCLE_TIME;
+            const double phase = std::fmod(t, CYCLE_TIME) / CYCLE_TIME;
+            const Vector3d circle_offset(CIRCLE_RADIUS * std::cos(theta), CIRCLE_RADIUS * std::sin(theta), 0.0);
+            const Vector3d square_offset = squareTrajectoryXY(phase, SQUARE_HALF_SIDE);
+
+            const Vector3d pL = TL_center.translation() + TL_center.rotation() * circle_offset + normal_offset_left * nL;
+            const Vector3d pR = TR_center.translation() + TR_center.rotation() * square_offset + normal_offset_right * nR;
+
+            input.Td_left = pinocchio::SE3(TL0.rotation(), pL);
+            input.Td_right = pinocchio::SE3(TR0.rotation(), pR);
+
+            // 2. 法向力：0→3N加载、3N恒力、3→0N卸载
+            double force_scale = 0.0;
+            if (elapsed < FORCE_RAMP_TIME)
+                force_scale = smoothStep5(elapsed / FORCE_RAMP_TIME);
+            else if (elapsed < TRACK_TIME)
+                force_scale = 1.0;
+            else if (elapsed < TRACK_TIME + FORCE_UNLOAD_TIME)
+                force_scale = 1.0 - smoothStep5((elapsed - TRACK_TIME) / FORCE_UNLOAD_TIME);
+
+            input.F_des_left.setZero();
+            input.F_des_right.setZero();
+            input.F_des_left.head<3>() = FZ_TARGET * force_scale * nL;
+            input.F_des_right.head<3>() = FZ_TARGET * force_scale * nR;
+
+            // 3. 读取真实关节位置及原始力，控制前进行安全检查
+            double qt[3] = {0}, ql[7] = {0}, qr[7] = {0};
+            double rawL[6] = {0}, rawR[6] = {0};
+            GetGroupPosition(sys.groups.torso_name, qt);
+            GetGroupPosition(sys.groups.left_arm_name, ql);
+            GetGroupPosition(sys.groups.right_arm_name, qr);
+            GetSensorForce(LEFT_FT_SENSOR_NAME, rawL);
+            GetSensorForce(RIGHT_FT_SENSOR_NAME, rawR);
+
+            for (int i = 0; i < 3; ++i)
+                q_real_full[sys.idx.active_q_idx[i]] = qt[i];
+            for (int i = 0; i < 7; ++i)
+            {
+                q_real_full[sys.idx.active_q_idx[3 + i]] = ql[i];
+                q_real_full[sys.idx.active_q_idx[10 + i]] = qr[i];
+            }
+
+            Vector6d localL, localR;
+            for (int i = 0; i < 6; ++i)
+            {
+                localL[i] = rawL[i] - sys.F_bias_left[i];
+                localR[i] = rawR[i] - sys.F_bias_right[i];
+            }
+
+            if (!q_real_full.allFinite() || !localL.allFinite() || !localR.allFinite())
+            {
+                experiment_ret = -420;
+                break;
+            }
+
+            const pinocchio::SE3 TL_real = fkineRelativeBase(sys.model, *sys.data, q_real_full, sys.idx.left_ee_frame_id);
+            const pinocchio::SE3 TR_real = fkineRelativeBase(sys.model, *sys.data, q_real_full, sys.idx.right_ee_frame_id);
+            const Vector6d FL_raw = sensorWrenchLocalToWorldAligned(TL_real, T_LEFT_EE_FT, localL);
+            const Vector6d FR_raw = sensorWrenchLocalToWorldAligned(TR_real, T_RIGHT_EE_FT, localR);
+            const double fnL_raw = -FL_raw.head<3>().dot(nL);
+            const double fnR_raw = -FR_raw.head<3>().dot(nR);
+
+            if (!std::isfinite(fnL_raw) || !std::isfinite(fnR_raw) || std::abs(fnL_raw) >= MAX_NORMAL_FORCE || std::abs(fnR_raw) >= MAX_NORMAL_FORCE)
+            {
+                std::cerr << "[ABORT] Raw force limit L=" << fnL_raw << " R=" << fnR_raw << std::endl;
+                experiment_ret = -420;
+                break;
+            }
+
+            // 限制沿工具法向的运动距离
+            const double depthL = nL.dot(TL_real.translation() - TL0.translation());
+            const double depthR = nR.dot(TR_real.translation() - TR0.translation());
+
+            if (std::abs(depthL) >= MAX_NORMAL_TRAVEL || std::abs(depthR) >= MAX_NORMAL_TRAVEL || std::abs(normal_offset_left) >= MAX_NORMAL_TRAVEL || std::abs(normal_offset_right) >= MAX_NORMAL_TRAVEL)
+            {
+                std::cerr << "[ABORT] Normal travel limit L=" << depthL << " R=" << depthR << std::endl;
+                experiment_ret = -423;
+                break;
+            }
+
+            // 4. FDCC控制
+            FDCCStepOutput output;
+            const int ret = fdccControlStep(sys, input, output, first_fdcc_cycle);
+            first_fdcc_cycle = false;
+
+            if (ret != 0)
+            {
+                experiment_ret = ret;
+                break;
+            }
+
+            // 5. 滤波后法向力
+            const Vector6d FL = sensorWrenchLocalToWorldAligned(output.T_left, T_LEFT_EE_FT, output.F_sensor_left_local);
+            const Vector6d FR = sensorWrenchLocalToWorldAligned(output.T_right, T_RIGHT_EE_FT, output.F_sensor_right_local);
+            const double fnL = -FL.head<3>().dot(nL);
+            const double fnR = -FR.head<3>().dot(nR);
+
+            if (!std::isfinite(fnL) || !std::isfinite(fnR) || std::abs(fnL) >= MAX_NORMAL_FORCE || std::abs(fnR) >= MAX_NORMAL_FORCE)
+            {
+                std::cerr << "[ABORT] Filtered force limit L=" << fnL << " R=" << fnR << std::endl;
+                experiment_ret = -420;
+                break;
+            }
+
+            // 6. 真实末端与虚拟末端跟踪误差
+            for (int i = 0; i < 17; ++i)
+                q_real_full[sys.idx.active_q_idx[i]] = sys.q_real[i];
+
+            const Vector3d realL = fkineRelativeBase(sys.model, *sys.data, q_real_full, sys.idx.left_ee_frame_id).translation();
+            const Vector3d realR = fkineRelativeBase(sys.model, *sys.data, q_real_full, sys.idx.right_ee_frame_id).translation();
+
+            if ((realL - output.T_left.translation()).norm() > MAX_TRACK_ERROR || (realR - output.T_right.translation()).norm() > MAX_TRACK_ERROR)
+            {
+                std::cerr << "[ABORT] Real/virtual tracking discrepancy." << std::endl;
+                experiment_ret = -421;
+                break;
+            }
+
+            // 7. 更新法向参考位置
+            normal_offset_left = nL.dot(output.T_left.translation() - TL0.translation());
+            normal_offset_right = nR.dot(output.T_right.translation() - TR0.translation());
+
+            // 8. 数据记录：40通道，与实验1保持一致
+            const Vector3d ld = TL0.rotation().transpose() * (output.T_left.translation() - TL0.translation());
+            const Vector3d rd = TR0.rotation().transpose() * (output.T_right.translation() - TR0.translation());
+
+            double record[40] = {0};
+            record[0] = sys.run_time;
+            std::copy(output.F_sensor_left_local.data(), output.F_sensor_left_local.data() + 6, record + 1);
+            std::copy(output.F_sensor_right_local.data(), output.F_sensor_right_local.data() + 6, record + 7);
+            std::copy(ld.data(), ld.data() + 3, record + 13);
+            std::copy(rd.data(), rd.data() + 3, record + 16);
+            record[19] = output.xerr_left.head<3>().norm();
+            record[20] = output.xerr_right.head<3>().norm();
+            record[21] = output.xerr_left.tail<3>().norm();
+            record[22] = output.xerr_right.tail<3>().norm();
+            for (int i = 0; i < 17; ++i)
+                record[23 + i] = sys.q_real[i];
+
+            RSaveDataFast1("fdcc_hri_exp1_2", 1, 60000, 40, record);
+
+            if (elapsed - last_print >= 0.5)
+            {
+                std::cout << "[FDCC] t=" << elapsed << " Fdes=" << FZ_TARGET * force_scale << " normal=(" << fnL << "," << fnR << ")N depth=(" << normal_offset_left * 1000.0 << "," << normal_offset_right * 1000.0 << ")mm" << std::endl;
+                last_print = elapsed;
+            }
+        }
+
+        if (!robot_ok() && experiment_ret == 0)
+            experiment_ret = -424;
+        DeviceStopRun();
+
+        std::cout << "FDCC Experiment 1-2 finished, ret=" << experiment_ret << std::endl;
+        return experiment_ret;
+    }
+
+    // ============================================================================
+    // 5. F/T sensor test
+    //    Read raw 6-axis force/torque data from both wrist sensors.
+    //    No bias compensation, deadzone processing, or robot motion commands.
+    // ============================================================================
+    int fdccFTSensorTest()
+    {
+        auto timer = CreateUserTimer();
+
+        std::cout << "========== F/T Sensor Test ==========" << std::endl;
+        std::cout << "Only reading sensors. No motion commands." << std::endl;
+
+        // 测试10秒，按照1kHz总线周期
+        for (int k = 0; k < 10000 && robot_ok(); ++k)
+        {
+            timer->Wait();
+
+            double F_left[6] = {0};
+            double F_right[6] = {0};
+
+            GetSensorForce(LEFT_FT_SENSOR_NAME, F_left);
+            GetSensorForce(RIGHT_FT_SENSOR_NAME, F_right);
+
+            // 检查传感器数据
+            for (int i = 0; i < 6; ++i)
+            {
+                if (!std::isfinite(F_left[i]) ||
+                    !std::isfinite(F_right[i]))
+                {
+                    std::cerr << "Invalid F/T sensor data!" << std::endl;
+                    return -1;
+                }
+            }
+
+            // 每100个周期打印一次，约10Hz
+            if (k % 100 == 0)
+            {
+                std::cout << "\nTime: " << k * 0.001 << " s" << std::endl;
+
+                std::cout << "Left  [Fx Fy Fz Mx My Mz]: ";
+                for (int i = 0; i < 6; ++i)
+                    std::cout << F_left[i] << " ";
+                std::cout << std::endl;
+
+                std::cout << "Right [Fx Fy Fz Mx My Mz]: ";
+                for (int i = 0; i < 6; ++i)
+                    std::cout << F_right[i] << " ";
+                std::cout << std::endl;
+            }
+        }
+
+        return 0;
+    }
     // ============================================================================
     // Public entry for main.cpp
     // ============================================================================
     int fdccHRIExperiment1_1Start()
     {
+        // return fdccNoMotionSelfTest();
+        // return fdccFTSensorTest();
+
         ClearDeviceError();
+        IMPORTJOINT(R0_FTS);
+        IMPORTJOINT(R1_FTS);
         IMPORTJOINT(R0_PTEST);
         IMPORTJOINT(R1_PTEST);
         IMPORTJOINT(R2_PTEST);
@@ -1041,12 +1462,71 @@ namespace fdcc
         RobotPower(0);
         RobotPower(1);
         RobotPower(2);
-        CustomMoveA(R0_PTEST, v1, R1_PTEST, v1, R2_PTEST, v1);
+        CustomMoveA(R0_FTS, v1, R1_FTS, v1, R2_PTEST, v1);
         FDCCContext sys;
         const int ret = initFDCC(sys);
         if (ret != 0)
             return ret;
-        return runExperiment1_1(sys, "fdcc_hri_real_data.csv");
+        return runExperiment1_1(sys);
     }
 
+    int fdccHRIExperiment1_2Start()
+    {
+        ClearDeviceError();
+
+        IMPORTJOINT(R0_FTS);
+        IMPORTJOINT(R1_FTS);
+        IMPORTJOINT(R0_exp2);
+        IMPORTJOINT(R1_exp2);
+        IMPORTJOINT(R2_PTEST);
+        IMPORTSPEED(v1);
+
+        RobotPower(0);
+        RobotPower(1);
+        RobotPower(2);
+
+        // MoveA运动至实验2初始位置
+        // CustomMoveA(R0_FTS, v1, R1_FTS, v1, R2_PTEST, v1);
+        CustomMoveA(R0_exp2, v1, R1_exp2, v1, R2_PTEST, v1);
+        setMoveThread(0);
+
+        // 初始化FDCC，必须保证当前没有接触外力
+        FDCCContext sys;
+        const int ret = initFDCC(sys);
+
+        if (ret != 0)
+        {
+            DeviceStopRun();
+            return ret;
+        }
+
+        // 直接执行XY轨迹与恒力控制
+        return runExperiment1_2(sys);
+    }
+
+    int MobileBaseDemo()
+    {
+        std::string ip = "192.168.10.100";
+
+        int port = 8888;
+        if (0 != DiffBaseConnect(ip, port))
+        {
+            return -1;
+        }
+        double cmd_vel[2] = {0.0, 0.05};
+        double cmd_vel_reverse[2] = {0.0, -0.05};
+        RTimer timer;
+        initUserTimer(&timer, 0, 50);
+
+        long cnt = 0;
+        bool flag = true;
+        std::cout << "[INFO]: connect sucess, begin speed mode test..." << std::endl;
+
+        DiffSpeed(cmd_vel);
+        Rsleep(5000);
+        DiffSpeed(cmd_vel_reverse);
+        Rsleep(5000);
+        DiffBaseClose();
+        return 0;
+    }
 } // namespace fdcc

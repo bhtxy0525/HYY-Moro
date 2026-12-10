@@ -18,7 +18,7 @@ extern int kinematics_test();
 extern int TeleTest();
 extern int TeleRecord();
 extern int HumanoidTeleoperationDemo(double position_scale);
-
+extern int MobileBaseDemo();
 int main(int argc, char *argv[])
 {
 	//------------------------initialize----------------------------------
@@ -42,13 +42,17 @@ int main(int argc, char *argv[])
 	//----------------Deploy your code--------------------------------------
 	// Rsleep(3000);
 	// kinematics_test();
-	HumanoidMoveDemo();
+	// HumanoidMoveDemo();
 	// HumanoidTeleoperationDemo(1.5);
 	// HumanoidServoDemo();
-
+	// MobileBaseDemo();
 	//----------------My paper code -------------------------------------
 	// fdcc::fdccNoMotionSelfTest();
 	// fdcc::fdccHRIExperiment1_1Start();
-
+	// fdcc::fdccHRIExperiment1_2Start();
+	//   ---------------exp3-----------------------------------------------
+	// fdcc::fdccFixedBaseExperiment3Start();
+	fdcc::fdccReactiveExperiment3Start();
+	// fdcc::fdccPSGExperiment3Start();
 	return 0;
 }

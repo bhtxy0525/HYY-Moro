@@ -17,9 +17,10 @@
 #include <string>
 #include <vector>
 
+#include "mobile_base_interface.h"
+
 namespace fdcc
 {
-
     using Vector3d = Eigen::Matrix<double, 3, 1>;
     using Vector6d = Eigen::Matrix<double, 6, 1>;
     using Vector17d = Eigen::Matrix<double, 17, 1>;
@@ -33,7 +34,7 @@ namespace fdcc
     // ============================================================================
     // 固定配置
     // ============================================================================
-    extern const std::string FDCC_MJCF_PATH;
+    extern const std::string FDCC_URDF_PATH;
     extern const std::string LEFT_EE_FRAME_NAME;
     extern const std::string RIGHT_EE_FRAME_NAME;
 
@@ -43,6 +44,8 @@ namespace fdcc
     inline constexpr double ALPHA_DF = 0.1;
     inline constexpr double Q_STEP_LIMIT = 0.001;
     inline constexpr double EPS = 1e-8;
+    inline constexpr double FORCE_DEADZONE = 1.0;  // 1.0N
+    inline constexpr double TORQUE_DEADZONE = 0.5; // 0.5Nm
 
     // 左右腕六维力传感器名称
     inline constexpr char LEFT_FT_SENSOR_NAME[] = "left_sensor";
@@ -65,7 +68,6 @@ namespace fdcc
         const char *torso_name = nullptr;
         const char *left_arm_name = nullptr;
         const char *right_arm_name = nullptr;
-        int timer_robot_index = 0;
     };
 
     struct ModelIndex
@@ -121,6 +123,8 @@ namespace fdcc
         Vector6d F_net_prev_right = Vector6d::Zero();
         Vector6d dF_filt_left = Vector6d::Zero();
         Vector6d dF_filt_right = Vector6d::Zero();
+        Vector6d F_bias_left = Vector6d::Zero();
+        Vector6d F_bias_right = Vector6d::Zero();
     };
 
     struct FDCCStepInput
@@ -140,19 +144,6 @@ namespace fdcc
         Vector6d F_sensor_right_local = Vector6d::Zero();
         Vector6d xerr_left = Vector6d::Zero();
         Vector6d xerr_right = Vector6d::Zero();
-    };
-
-    struct FDCCLogRow
-    {
-        double t = 0.0;
-        Vector6d F_left_sensor_local = Vector6d::Zero();
-        Vector6d F_right_sensor_local = Vector6d::Zero();
-        Vector3d left_disp_local = Vector3d::Zero();
-        Vector3d right_disp_local = Vector3d::Zero();
-        double left_pos_error = 0.0;
-        double right_pos_error = 0.0;
-        double left_rot_error = 0.0;
-        double right_rot_error = 0.0;
     };
 
     // ============================================================================
@@ -310,17 +301,6 @@ namespace fdcc
                                             double a_lim);
 
     // ============================================================================
-    // 实验数据记录
-    // ============================================================================
-
-    /**
-     * @brief 将FDCC实验过程中记录的数据保存为CSV文件
-     * @param path CSV文件保存路径
-     * @param log 实验数据记录，每个元素对应一个控制周期
-     */
-    void saveLogCSV(const std::string &path, const std::vector<FDCCLogRow> &log);
-
-    // ============================================================================
     // FDCC控制器接口
     // ============================================================================
 
@@ -338,7 +318,8 @@ namespace fdcc
      * @param out 输出当前末端位姿、传感器数据及位姿误差
      * @return 0:本周期执行成功；负数:安全检查或控制流程失败
      */
-    int fdccControlStep(FDCCContext &ctx, const FDCCStepInput &in, FDCCStepOutput &out);
+    int fdccControlStep(FDCCContext &ctx, const FDCCStepInput &in, FDCCStepOutput &out,
+                        bool initialize_force_pd = false);
 
     /**
      * @brief FDCC 无运动自检
@@ -349,14 +330,25 @@ namespace fdcc
     // ============================================================================
     // 实验接口
     // ============================================================================
+    /**
+     * @brief 左右腕部六维力/力矩传感器测试
+     *
+     * @details 以总线周期读取左右传感器的原始六维力/力矩数据，
+     *          每100个周期输出一次，用于检查传感器通信、
+     *          静态噪声、施力响应及坐标轴方向。
+     *          测试持续10000个周期（1 kHz下约10 s），
+     *          不进行偏置补偿、死区处理或机器人运动控制。
+     *
+     * @return int 0：测试正常结束；-1：传感器数据包含NaN或Inf。
+     */
+    int fdccFTSensorTest();
 
     /**
      * @brief 执行实验1-1的真机FDCC循环并记录实验数据
      * @param ctx 已初始化的FDCC运行上下文
-     * @param csv_path 实验数据CSV保存路径
      * @return 0:正常结束；负数:实验过程中发生错误
      */
-    int runExperiment1_1(FDCCContext &ctx, const std::string &csv_path);
+    int runExperiment1_1(FDCCContext &ctx);
 
     /**
      * @brief 实验1-1对外启动接口，可直接在main函数中调用
@@ -364,8 +356,74 @@ namespace fdcc
      */
     int fdccHRIExperiment1_1Start();
 
-    // 后续实验可按相同形式增加：
-    // int runExperiment1_2(FDCCContext &ctx, const std::string &csv_path);
-    // int fdccHRIExperiment1_2Start();
+    /**
+     * @brief 执行实验1-2：双臂柔顺轨迹跟踪与恒力干预实验
+     *
+     * @details
+     * 左臂执行XY平面圆形轨迹，右臂执行XY平面正方形轨迹。
+     * 圆形直径和正方形边长均为0.1m。
+     * 双臂同时运动，各自完成3次轨迹循环。
+     *
+     * 实验时序：
+     * 1. 预加载阶段：1s，平滑建立Z方向期望恒力；
+     * 2. 轨迹跟踪阶段：30s，双臂同步执行轨迹并保持恒力；
+     * 3. 力卸载阶段：1s，平滑撤除期望恒力；
+     * 4. 结束保持阶段：10s，保持末端期望位姿。
+     *
+     * 实验过程中使用FDCC控制器进行双臂柔顺控制，
+     * 并通过HYY SDK记录实验数据。
+     * 数据采用与实验1-1一致的40通道格式。
+     *
+     * @param ctx 已完成初始化的FDCC运行上下文，
+     *            双臂应已运动至各自轨迹起始位置
+     *
+     * @return 0：实验正常结束；
+     *         负数：初始化、控制或安全检查发生错误
+     */
+    int runExperiment1_2(FDCCContext &ctx);
+
+    /**
+     * @brief 实验1-2对外启动接口，可直接在main函数中调用
+     *
+     * @details
+     * 完成机器人上电、双臂预定位、FDCC初始化，
+     * 随后执行双臂轨迹跟踪与恒力干预实验。
+     *
+     * @return 0：实验正常结束；
+     *         负数：运动、初始化或控制过程发生错误
+     */
+    int fdccHRIExperiment1_2Start();
+
+    /**
+     * @brief 启动实验3的Fixed-base对照组
+     * @param interaction_mode 上肢运动模式：0-人工定点拖拽，1-双臂自动轨迹
+     * @return 0：实验正常结束；负数：初始化或控制过程失败
+     */
+    int fdccFixedBaseExperiment3Start(int interaction_mode = 0);
+
+    /**
+     * @brief 启动实验3的Reactive Recovery方法
+     * @param interaction_mode 上肢运动模式：0-人工定点拖拽，1-双臂自动轨迹
+     * @return 0：实验正常结束；负数：初始化、通信、QP或控制过程发生错误
+     */
+    int fdccReactiveExperiment3Start(int interaction_mode = 0);
+
+    /**
+     * @brief 启动实验3的PSG-FDCC方法
+     * @param interaction_mode 上肢运动模式：0-人工定点拖拽，1-双臂自动轨迹
+     * @return 0：实验正常结束；负数：初始化、通信、QP或控制过程发生错误
+     */
+    int fdccPSGExperiment3Start(int interaction_mode = 0);
+
+    /**
+     * @brief 执行PSG参数离线测试
+     *
+     * @details 使用构造的任务状态测试工作空间裕度计算、
+     *          预测计算、QP求解及底盘导纳离散模型。
+     *          不连接移动底盘，也不发送机器人运动指令。
+     *
+     * @return 0：所有测试通过；负数：参数检查或测试项目失败
+     */
+    int fdccPSGParameterTest();
 
 } // namespace fdcc

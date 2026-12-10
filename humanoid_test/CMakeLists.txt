@@ -17,6 +17,7 @@ include_directories(
 	./depend/wbc_base/include
 	./src/FDCC
 	./src/AVP_TELE
+	./src/MobileBase
 )
 find_package(pinocchio)
 find_package(qpSWIFT REQUIRED)
@@ -28,10 +29,11 @@ link_directories(
 aux_source_directory(./examples DIR_SRCS)
 aux_source_directory(./src/FDCC FDCC_SRCS)
 aux_source_directory(./src/AVP_TELE AVP_TELE_SRCS)
+aux_source_directory(./src/MobileBase MOBILEBASE_SRCS)
 
 # 可执行文件输出目录
-set(EXECUTABLE_OUTPUT_PATH /home/robot/Documents/humanoid_test)
-add_executable(${PROJECT_NAME} ${DIR_SRCS} ${FDCC_SRCS} ${AVP_TELE_SRCS})
+set(EXECUTABLE_OUTPUT_PATH /home/robot/Documents/humanoid_test/build)
+add_executable(${PROJECT_NAME} ${DIR_SRCS} ${FDCC_SRCS} ${AVP_TELE_SRCS} ${MOBILEBASE_SRCS})
 
 target_precompile_headers(${PROJECT_NAME} PRIVATE
     <Eigen/Dense>
@@ -56,7 +58,7 @@ target_link_libraries(${PROJECT_NAME}
 	WBC
 	#opengjk_ce
 	pinocchio::pinocchio
-	#qpSWIFT::qpSWIFT-shared
+	qpSWIFT::qpSWIFT-shared
 	)
 
 
