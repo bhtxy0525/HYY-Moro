@@ -52,7 +52,7 @@ int main(int argc, char *argv[])
 	// fdcc::fdccHRIExperiment1_2Start();
 	//   ---------------exp3-----------------------------------------------
 	// fdcc::fdccFixedBaseExperiment3Start();
-	fdcc::fdccReactiveExperiment3Start();
-	// fdcc::fdccPSGExperiment3Start();
+	// fdcc::fdccReactiveExperiment3Start(1); // 0-定点拖拽;1-自动轨迹
+	fdcc::fdccPSGExperiment3Start(1);
 	return 0;
 }

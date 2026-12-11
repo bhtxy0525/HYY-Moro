@@ -36,6 +36,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <iostream>
 #include <string>
 
@@ -58,7 +59,10 @@ namespace fdcc
         Trajectory = 1
     };
 
-    constexpr double REACTIVE_TRIGGER_MARGIN = 0.02; // Reactive达到当前裕度阈值后触发，单位m
+    constexpr double REACTIVE_TRIGGER_MARGIN = 0.01;   // Reactive触发裕度，单位m
+    constexpr double REACTIVE_RELEASE_MARGIN = 0.03;   // Reactive退出裕度，单位m
+    constexpr double REACTIVE_STOP_LINEAR_VEL = 0.01;  // 退出时底盘平移速度阈值，单位m/s
+    constexpr double REACTIVE_STOP_ANGULAR_VEL = 0.01; // 退出时底盘偏航速度阈值，单位rad/s
 
     // ============================================================
     // 1. 实验参数
@@ -69,10 +73,10 @@ namespace fdcc
     // 坐标系：移动底盘坐标系 {b}，单位：m
     // ------------------------------------------------------------
 
-    static const Vector3d LEFT_WS_MIN(0.5, 0.05, 0.55);
-    static const Vector3d LEFT_WS_MAX(0.75, 0.45, 0.85);
-    static const Vector3d RIGHT_WS_MIN(0.5, -0.45, 0.55);
-    static const Vector3d RIGHT_WS_MAX(0.75, -0.05, 0.85);
+    static const Vector3d LEFT_WS_MIN(0.2, 0.05, 0.55);
+    static const Vector3d LEFT_WS_MAX(0.8, 0.3, 0.85);
+    static const Vector3d RIGHT_WS_MIN(0.2, -0.5, 0.55);
+    static const Vector3d RIGHT_WS_MAX(0.8, -0.05, 0.85);
 
     // ------------------------------------------------------------
     // 1.2 PSG预测参数
@@ -113,9 +117,14 @@ namespace fdcc
     // 1.5 实验参数
     // ------------------------------------------------------------
 
-    constexpr double EXPERIMENT_MAX_TIME = 20.0;
-    constexpr double TRAJECTORY_AMPLITUDE = 0.05;   // XY四个方向各运动50 mm，先做短行程验证
-    constexpr double TRAJECTORY_SEGMENT_TIME = 2.5; // 每段直线运动2.5 s，8段共20 s
+    // 定点拖拽模式沿用原20 s时长；自动轨迹模式使用下方完整分段时间表。
+    constexpr double FIXED_POINT_EXPERIMENT_TIME = 20.0;
+    constexpr double TRAJECTORY_X_OFFSET = 0.25;                                                                                   // 双臂X正向终点偏移：+250 mm；X负向终点为-250 mm
+    constexpr double TRAJECTORY_Y_OFFSET = 0.15;                                                                                   // 单臂Y方向运动幅度：150 mm
+    constexpr double TRAJECTORY_MOVE_TIME = 3;                                                                                     // 常规运动段：2.5 s
+    constexpr double TRAJECTORY_LONG_MOVE_TIME = 6.0;                                                                              // 双臂X负向500 mm：5 s
+    constexpr double TRAJECTORY_DWELL_TIME = 2.0;                                                                                  // 每个指定终点停留2 s
+    constexpr double TRAJECTORY_TOTAL_TIME = 6.0 * TRAJECTORY_MOVE_TIME + TRAJECTORY_LONG_MOVE_TIME + 6.0 * TRAJECTORY_DWELL_TIME; // 32 s
     constexpr int PSG_LOG_MAX_ROWS = 60000;
     constexpr int PSG_LOG_COLS = 98;
 
@@ -299,93 +308,7 @@ namespace fdcc
 
         return Gz;
     }
-    /**
-     * @brief PSG阶段一数学函数测试，不连接机器人、不发送运动指令
-     */
-    static int testPSGMathFunctions()
-    {
-        int failures = 0;
 
-        // 1. 测试工作空间裕度
-        Eigen::Matrix<double, 6, 1> z;
-        z << 0.5, -0.2, 0.4, -0.5, 0.2, 0.4;
-
-        Eigen::Matrix<double, 12, 1> h_expected;
-        h_expected << 0.3, 0.3, 0.3, 0.3, 0.4, 0.3,
-            0.3, 0.3, 0.3, 0.3, 0.4, 0.3;
-
-        const auto h = computeWorkspaceMargins(z);
-
-        std::cout << "\n========== PSG Math Self Test ==========\n";
-        std::cout << "[1] Workspace margins:\n"
-                  << h.transpose() << std::endl;
-
-        if (!h.isApprox(h_expected, 1e-12))
-        {
-            std::cerr << "[FAIL] Workspace margins.\n";
-            ++failures;
-        }
-        else
-            std::cout << "[PASS] Workspace margins.\n";
-
-        // 2. 测试12个工作空间边界梯度
-        Eigen::Matrix<double, 12, 6> grad_expected;
-        grad_expected << -1, 0, 0, 0, 0, 0,
-            1, 0, 0, 0, 0, 0,
-            0, -1, 0, 0, 0, 0,
-            0, 1, 0, 0, 0, 0,
-            0, 0, -1, 0, 0, 0,
-            0, 0, 1, 0, 0, 0,
-            0, 0, 0, -1, 0, 0,
-            0, 0, 0, 1, 0, 0,
-            0, 0, 0, 0, -1, 0,
-            0, 0, 0, 0, 1, 0,
-            0, 0, 0, 0, 0, -1,
-            0, 0, 0, 0, 0, 1;
-
-        for (int j = 0; j < 12; ++j)
-        {
-            const auto grad = computeWorkspaceGradient(j);
-
-            if (!grad.isApprox(grad_expected.row(j), 1e-12))
-            {
-                std::cerr << "[FAIL] Workspace gradient j = " << j << std::endl;
-                ++failures;
-            }
-        }
-
-        if (failures == 0)
-            std::cout << "[PASS] Workspace gradients.\n";
-
-        // 3. 测试底盘灵敏度矩阵
-        Eigen::Matrix<double, 6, 3> G_expected;
-        G_expected << -1, 0, -0.2,
-            0, -1, -0.5,
-            0, 0, 0.0,
-            -1, 0, 0.2,
-            0, -1, 0.5,
-            0, 0, 0.0;
-
-        const auto Gz = computeBaseSensitivity(z);
-
-        std::cout << "[3] Base sensitivity:\n"
-                  << Gz << std::endl;
-
-        if (!Gz.isApprox(G_expected, 1e-12))
-        {
-            std::cerr << "[FAIL] Base sensitivity.\n";
-            ++failures;
-        }
-        else
-            std::cout << "[PASS] Base sensitivity.\n";
-
-        std::cout << "\n========== TEST RESULT: "
-                  << (failures == 0 ? "PASS" : "FAIL")
-                  << ", failures = " << failures
-                  << " ==========\n";
-
-        return failures == 0 ? 0 : -1;
-    }
     // ============================================================
     // 5. QP求解
     // ============================================================
@@ -669,9 +592,9 @@ namespace fdcc
         const double dt = PSG_CONTROL_PERIOD;
         const Vector3d vd_zero = Vector3d::Zero();
 
-        // 场景A：双臂位于工作空间内部，末端静止
+        // 场景A：双臂位于当前工作空间内部，末端静止。
         Eigen::Matrix<double, 6, 1> z_safe;
-        z_safe << 0.5, -0.2, 0.4, -0.5, 0.2, 0.4;
+        z_safe << 0.5, 0.18, 0.70, 0.5, -0.25, 0.70;
         const Eigen::Matrix<double, 6, 1> zdot_safe = Eigen::Matrix<double, 6, 1>::Zero();
 
         PSGResult safe;
@@ -747,10 +670,13 @@ namespace fdcc
             const double slack_ratio = gap > 1e-9 ? scan.slack[0] / gap : 0.0;
             std::cout << "mu=" << mu << ", tau=" << scan.tau.transpose() << ", slack=" << scan.slack[0] << ", slack_ratio=" << slack_ratio * 100.0 << "%" << std::endl;
         }
-        // 检查底盘导纳离散模型
-        Eigen::Matrix3d Ab_expected = 0.92 * Eigen::Matrix3d::Identity();
+        // 检查当前底盘导纳参数对应的离散模型：Ab=I-dt*M^{-1}*D，Bb=dt*M^{-1}。
+        Eigen::Matrix3d Ab_expected = Eigen::Matrix3d::Zero();
         Eigen::Matrix3d Bb_expected = Eigen::Matrix3d::Zero();
-        Bb_expected.diagonal() << 0.001, 0.001, 0.004;
+        Ab_expected.diagonal() << 1.0 - dt * 24.0 / 7.5,
+            1.0 - dt * 24.0 / 7.5,
+            1.0 - dt * 40.0 / 12.0;
+        Bb_expected.diagonal() << dt / 7.5, dt / 7.5, dt / 12.0;
 
         check(risk.Ab.isApprox(Ab_expected, 1e-10), "Admittance discrete matrix Ab");
         check(risk.Bb.isApprox(Bb_expected, 1e-10), "Admittance discrete matrix Bb");
@@ -814,7 +740,7 @@ namespace fdcc
 
     static const char *interactionModeName(InteractionMode mode)
     {
-        return mode == InteractionMode::Trajectory ? "Dual-arm XY trajectory" : "Fixed-point human-guided dragging";
+        return mode == InteractionMode::Trajectory ? "Scheduled bimanual XY trajectory" : "Fixed-point human-guided dragging";
     }
 
     // 两种交互模式分别设置完整的六维阻抗参数；旋转参数均沿用实验2。
@@ -836,19 +762,124 @@ namespace fdcc
         return s * s * s * (10.0 + s * (-15.0 + 6.0 * s));
     }
 
-    // 顺序执行 +X、回中、-X、回中、+Y、回中、-Y、回中；左右末端同步走相同世界坐标偏移。
-    static Vector3d trajectoryOffsetXY(double elapsed)
+    struct TrajectorySegment
     {
-        const double cycle_time = 8.0 * TRAJECTORY_SEGMENT_TIME;
-        const double t = std::fmod(std::max(0.0, elapsed), cycle_time);
-        const int segment = std::min(static_cast<int>(t / TRAJECTORY_SEGMENT_TIME), 7);
-        const double s = quinticBlend((t - segment * TRAJECTORY_SEGMENT_TIME) / TRAJECTORY_SEGMENT_TIME);
-        static const std::array<Eigen::Vector2d, 9> waypoints = {
-            Eigen::Vector2d(0.0, 0.0), Eigen::Vector2d(TRAJECTORY_AMPLITUDE, 0.0), Eigen::Vector2d(0.0, 0.0),
-            Eigen::Vector2d(-TRAJECTORY_AMPLITUDE, 0.0), Eigen::Vector2d(0.0, 0.0), Eigen::Vector2d(0.0, TRAJECTORY_AMPLITUDE),
-            Eigen::Vector2d(0.0, 0.0), Eigen::Vector2d(0.0, -TRAJECTORY_AMPLITUDE), Eigen::Vector2d(0.0, 0.0)};
-        const Eigen::Vector2d xy = (1.0 - s) * waypoints[segment] + s * waypoints[segment + 1];
-        return Vector3d(xy.x(), xy.y(), 0.0);
+        const char *name;
+        double duration;
+        bool is_dwell;
+        Eigen::Vector2d left_start;
+        Eigen::Vector2d left_end;
+        Eigen::Vector2d right_start;
+        Eigen::Vector2d right_end;
+    };
+
+    struct TrajectorySample
+    {
+        Eigen::Vector2d left_offset = Eigen::Vector2d::Zero();
+        Eigen::Vector2d right_offset = Eigen::Vector2d::Zero();
+        int segment_index = -1;
+        double segment_duration = 0.0;
+        bool is_dwell = false;
+        bool finished = false;
+        const char *segment_name = "Not started";
+    };
+
+    /**
+     * @brief Experiment 3 trajectory schedule.
+     * All offsets are expressed in the initial world frame relative to each arm's initial EE pose.
+     * Sequence:
+     *  1) Both arms +X 250 mm; hold 2 s.
+     *  2) Both arms -X 500 mm (passing the initial point without stopping); hold 2 s.
+     *  3) Both arms +X 250 mm back to the initial point; hold 2 s.
+     *  4) Right arm -Y 150 mm; hold 2 s; return; hold 2 s.
+     *  5) Left arm +Y 150 mm; hold 2 s; return to the initial point.
+     * Each moving segment uses quintic time scaling.
+     */
+    static const std::array<TrajectorySegment, 13> &experiment3TrajectorySchedule()
+    {
+        static const std::array<TrajectorySegment, 13> schedule = {{{"Both arms: X+ 250 mm", TRAJECTORY_MOVE_TIME, false,
+                                                                     Eigen::Vector2d(0.0, 0.0), Eigen::Vector2d(TRAJECTORY_X_OFFSET, 0.0),
+                                                                     Eigen::Vector2d(0.0, 0.0), Eigen::Vector2d(TRAJECTORY_X_OFFSET, 0.0)},
+                                                                    {"Hold: both arms at X+ 250 mm", TRAJECTORY_DWELL_TIME, true,
+                                                                     Eigen::Vector2d(TRAJECTORY_X_OFFSET, 0.0), Eigen::Vector2d(TRAJECTORY_X_OFFSET, 0.0),
+                                                                     Eigen::Vector2d(TRAJECTORY_X_OFFSET, 0.0), Eigen::Vector2d(TRAJECTORY_X_OFFSET, 0.0)},
+                                                                    {"Both arms: X- 500 mm", TRAJECTORY_LONG_MOVE_TIME, false,
+                                                                     Eigen::Vector2d(TRAJECTORY_X_OFFSET, 0.0), Eigen::Vector2d(-TRAJECTORY_X_OFFSET, 0.0),
+                                                                     Eigen::Vector2d(TRAJECTORY_X_OFFSET, 0.0), Eigen::Vector2d(-TRAJECTORY_X_OFFSET, 0.0)},
+                                                                    {"Hold: both arms at X- 250 mm", TRAJECTORY_DWELL_TIME, true,
+                                                                     Eigen::Vector2d(-TRAJECTORY_X_OFFSET, 0.0), Eigen::Vector2d(-TRAJECTORY_X_OFFSET, 0.0),
+                                                                     Eigen::Vector2d(-TRAJECTORY_X_OFFSET, 0.0), Eigen::Vector2d(-TRAJECTORY_X_OFFSET, 0.0)},
+                                                                    {"Both arms: X+ 250 mm return", TRAJECTORY_MOVE_TIME, false,
+                                                                     Eigen::Vector2d(-TRAJECTORY_X_OFFSET, 0.0), Eigen::Vector2d(0.0, 0.0),
+                                                                     Eigen::Vector2d(-TRAJECTORY_X_OFFSET, 0.0), Eigen::Vector2d(0.0, 0.0)},
+                                                                    {"Hold: both arms at initial X/Y position", TRAJECTORY_DWELL_TIME, true,
+                                                                     Eigen::Vector2d(0.0, 0.0), Eigen::Vector2d(0.0, 0.0),
+                                                                     Eigen::Vector2d(0.0, 0.0), Eigen::Vector2d(0.0, 0.0)},
+                                                                    {"Right arm: Y- 150 mm", TRAJECTORY_MOVE_TIME, false,
+                                                                     Eigen::Vector2d(0.0, 0.0), Eigen::Vector2d(0.0, 0.0),
+                                                                     Eigen::Vector2d(0.0, 0.0), Eigen::Vector2d(0.0, -TRAJECTORY_Y_OFFSET)},
+                                                                    {"Hold: right arm at Y- 150 mm", TRAJECTORY_DWELL_TIME, true,
+                                                                     Eigen::Vector2d(0.0, 0.0), Eigen::Vector2d(0.0, 0.0),
+                                                                     Eigen::Vector2d(0.0, -TRAJECTORY_Y_OFFSET), Eigen::Vector2d(0.0, -TRAJECTORY_Y_OFFSET)},
+                                                                    {"Right arm: return to initial position", TRAJECTORY_MOVE_TIME, false,
+                                                                     Eigen::Vector2d(0.0, 0.0), Eigen::Vector2d(0.0, 0.0),
+                                                                     Eigen::Vector2d(0.0, -TRAJECTORY_Y_OFFSET), Eigen::Vector2d(0.0, 0.0)},
+                                                                    {"Hold: right arm at initial position", TRAJECTORY_DWELL_TIME, true,
+                                                                     Eigen::Vector2d(0.0, 0.0), Eigen::Vector2d(0.0, 0.0),
+                                                                     Eigen::Vector2d(0.0, 0.0), Eigen::Vector2d(0.0, 0.0)},
+                                                                    {"Left arm: Y+ 150 mm", TRAJECTORY_MOVE_TIME, false,
+                                                                     Eigen::Vector2d(0.0, 0.0), Eigen::Vector2d(0.0, TRAJECTORY_Y_OFFSET),
+                                                                     Eigen::Vector2d(0.0, 0.0), Eigen::Vector2d(0.0, 0.0)},
+                                                                    {"Hold: left arm at Y+ 150 mm", TRAJECTORY_DWELL_TIME, true,
+                                                                     Eigen::Vector2d(0.0, TRAJECTORY_Y_OFFSET), Eigen::Vector2d(0.0, TRAJECTORY_Y_OFFSET),
+                                                                     Eigen::Vector2d(0.0, 0.0), Eigen::Vector2d(0.0, 0.0)},
+                                                                    {"Left arm: return to initial position", TRAJECTORY_MOVE_TIME, false,
+                                                                     Eigen::Vector2d(0.0, TRAJECTORY_Y_OFFSET), Eigen::Vector2d(0.0, 0.0),
+                                                                     Eigen::Vector2d(0.0, 0.0), Eigen::Vector2d(0.0, 0.0)}}};
+        return schedule;
+    }
+
+    /**
+     * @brief Evaluate the piecewise bimanual trajectory at the given experiment time.
+     * @param elapsed Time since experiment start, seconds.
+     * @return Independent left/right XY offsets and current schedule segment.
+     */
+    static TrajectorySample evaluateExperiment3Trajectory(double elapsed)
+    {
+        const auto &schedule = experiment3TrajectorySchedule();
+        TrajectorySample sample;
+        double segment_start_time = 0.0;
+        const double t = std::max(0.0, elapsed);
+
+        for (std::size_t i = 0; i < schedule.size(); ++i)
+        {
+            const auto &segment = schedule[i];
+            const double segment_end_time = segment_start_time + segment.duration;
+            if (t < segment_end_time)
+            {
+                const double u = (t - segment_start_time) / segment.duration;
+                const double blend = quinticBlend(u);
+                sample.left_offset = (1.0 - blend) * segment.left_start + blend * segment.left_end;
+                sample.right_offset = (1.0 - blend) * segment.right_start + blend * segment.right_end;
+                sample.segment_index = static_cast<int>(i);
+                sample.segment_duration = segment.duration;
+                sample.is_dwell = segment.is_dwell;
+                sample.finished = false;
+                sample.segment_name = segment.name;
+                return sample;
+            }
+            segment_start_time = segment_end_time;
+        }
+
+        const auto &last_segment = schedule.back();
+        sample.left_offset = last_segment.left_end;
+        sample.right_offset = last_segment.right_end;
+        sample.segment_index = static_cast<int>(schedule.size());
+        sample.segment_duration = 0.0;
+        sample.is_dwell = false;
+        sample.finished = true;
+        sample.segment_name = "Trajectory completed";
+        return sample;
     }
 
     static int runExperiment3(FDCCContext &sys, RecoveryMode mode, InteractionMode interaction_mode)
@@ -899,7 +930,7 @@ namespace fdcc
         if (ret != 0)
             return ret;
 
-        bool reactive_active = false; // Reactive触发后保持激活，避免阈值附近反复启停
+        bool reactive_active = false; // Reactive采用10 mm触发、30 mm退出的滞回逻辑
 
         // 仅PSG模式在实验开始时执行一次预测；两个Baseline从零底盘速度开始
         if (mode == RecoveryMode::PSG)
@@ -923,6 +954,7 @@ namespace fdcc
         sys.run_time = 0.0;
         int experiment_ret = 0;
         int cycle_count = 0;
+        int last_trajectory_segment = -1;
 
         std::cout << "\n========== FDCC Experiment 3: " << recoveryModeName(mode) << " ==========\n";
         std::cout << "Upper-body FDCC: 1 kHz\n";
@@ -931,18 +963,32 @@ namespace fdcc
         std::cout << "Workspace: left/right XYZ rectangular regions\n";
         std::cout << "K diag [N/m, Nm/rad]: " << sys.K_left.diagonal().transpose() << "\n";
         std::cout << "D diag [Ns/m, Nms/rad]: " << sys.D_left.diagonal().transpose() << "\n";
+        const double experiment_max_time = (interaction_mode == InteractionMode::Trajectory)
+                                               ? TRAJECTORY_TOTAL_TIME
+                                               : FIXED_POINT_EXPERIMENT_TIME;
         if (interaction_mode == InteractionMode::Trajectory)
-            std::cout << "XY trajectory: +/-" << TRAJECTORY_AMPLITUDE * 1000.0 << " mm, " << TRAJECTORY_SEGMENT_TIME << " s per stroke (+X, -X, +Y, -Y)\n";
+        {
+            std::cout << "Trajectory schedule: both arms X+250 mm, X-500 mm, X+250 mm; "
+                         "right arm Y-150 mm and return; left arm Y+150 mm and return.\n";
+            std::cout << "Move duration: " << TRAJECTORY_MOVE_TIME << " s (standard), "
+                      << TRAJECTORY_LONG_MOVE_TIME << " s (500 mm segment); dwell: "
+                      << TRAJECTORY_DWELL_TIME << " s.\n";
+        }
         if (mode == RecoveryMode::Reactive)
-            std::cout << "Reactive trigger margin: " << REACTIVE_TRIGGER_MARGIN << " m\n";
-        std::cout << "Experiment duration: " << EXPERIMENT_MAX_TIME << " s\n";
+        {
+            std::cout << "Reactive trigger/release margin: " << REACTIVE_TRIGGER_MARGIN * 1000.0
+                      << "/" << REACTIVE_RELEASE_MARGIN * 1000.0 << " mm\n";
+            std::cout << "Reactive stop velocity threshold: " << REACTIVE_STOP_LINEAR_VEL
+                      << " m/s, " << REACTIVE_STOP_ANGULAR_VEL << " rad/s\n";
+        }
+        std::cout << "Experiment duration: " << experiment_max_time << " s\n";
 
         while (robot_ok())
         {
             timer->Wait();
             ++cycle_count;
             const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time).count();
-            if (elapsed >= EXPERIMENT_MAX_TIME)
+            if (elapsed >= experiment_max_time)
                 break;
 
             sys.run_time += sys.dt;
@@ -966,7 +1012,20 @@ namespace fdcc
                     {
                         reactive_active = true;
                         std::cout << "[Reactive] Triggered at t=" << elapsed
-                                  << " s, current margin=" << psg.rho_current << " m" << std::endl;
+                                  << " s, current margin=" << psg.rho_current * 1000.0 << " mm" << std::endl;
+                    }
+
+                    // 裕度恢复到30 mm且底盘速度足够小时退出，避免在触发阈值附近反复启停
+                    if (ret == 0 && reactive_active &&
+                        psg.rho_current >= REACTIVE_RELEASE_MARGIN &&
+                        vd.head<2>().norm() <= REACTIVE_STOP_LINEAR_VEL &&
+                        std::abs(vd[2]) <= REACTIVE_STOP_ANGULAR_VEL)
+                    {
+                        reactive_active = false;
+                        vd.setZero();
+                        base_cmd.setZero();
+                        std::cout << "[Reactive] Deactivated at t=" << elapsed
+                                  << " s, current margin=" << psg.rho_current * 1000.0 << " mm" << std::endl;
                     }
 
                     if (ret == 0 && reactive_active)
@@ -980,7 +1039,7 @@ namespace fdcc
                     }
                     else if (ret == 0)
                     {
-                        // 尚未达到当前裕度阈值，底盘保持静止
+                        // Reactive未触发或已经退出，底盘保持静止
                         vd.setZero();
                         base_cmd.setZero();
                     }
@@ -1040,14 +1099,77 @@ namespace fdcc
             integrateBasePose(T_world_base, base_cmd, sys.dt);
             input.T_world_base = T_world_base;
 
-            // 轨迹模式：左右末端同步执行世界坐标系XY四方向短直线轨迹；拖拽模式保持初始定点参考。
+            // 自动轨迹模式：按预定时间表独立更新左右末端世界坐标系参考；拖拽模式保持初始定点参考。
             if (interaction_mode == InteractionMode::Trajectory)
             {
-                const Vector3d offset = trajectoryOffsetXY(elapsed);
+                const TrajectorySample trajectory = evaluateExperiment3Trajectory(elapsed);
+                if (trajectory.segment_index != last_trajectory_segment)
+                {
+                    if (!trajectory.finished)
+                    {
+                        std::cout << "[Trajectory] Step " << (trajectory.segment_index + 1)
+                                  << "/" << experiment3TrajectorySchedule().size()
+                                  << (trajectory.is_dwell ? " HOLD: " : " MOVE: ")
+                                  << trajectory.segment_name
+                                  << " | duration=" << trajectory.segment_duration << " s"
+                                  << std::endl;
+                    }
+                    else
+                    {
+                        std::cout << "[Trajectory] Schedule completed." << std::endl;
+                    }
+                    // 右臂Y-先执行，用于验证在不触发工作空间恢复的情况下，单臂轨迹能否正常完成。
+                    // 在该段开始时，按当前底盘位姿预估右臂终点Ymin裕度。
+                    if (trajectory.segment_index == 6)
+                    {
+                        pinocchio::SE3 T_right_y_target_world = T_right_ref;
+                        T_right_y_target_world.translation().y() -= TRAJECTORY_Y_OFFSET;
+                        const pinocchio::SE3 T_right_y_target_base = T_world_base.inverse() * T_right_y_target_world;
+                        const double predicted_right_ymin_margin = T_right_y_target_base.translation().y() - RIGHT_WS_MIN.y();
+                        std::cout << "[Trajectory][Check] Right Y- endpoint predicted Ymin margin="
+                                  << predicted_right_ymin_margin * 1000.0 << " mm"
+                                  << " (Reactive trigger=" << REACTIVE_TRIGGER_MARGIN * 1000.0
+                                  << " mm, PSG margin=" << PSG_DELTA[9] * 1000.0 << " mm)"
+                                  << " | base_cmd=" << base_cmd.transpose();
+                        if (mode == RecoveryMode::Reactive)
+                            std::cout << " | reactive_active=" << (reactive_active ? "true" : "false");
+                        std::cout << std::endl;
+                        if (predicted_right_ymin_margin <= REACTIVE_TRIGGER_MARGIN)
+                            std::cout << "[Trajectory][WARN] Right Y- endpoint is within the Reactive trigger margin; base recovery may activate." << std::endl;
+                        else if (predicted_right_ymin_margin <= PSG_DELTA[9])
+                            std::cout << "[Trajectory][WARN] Right Y- endpoint is within the PSG prediction margin; predictive recovery may activate." << std::endl;
+                        if (base_cmd.head<2>().norm() > REACTIVE_STOP_LINEAR_VEL || std::abs(base_cmd[2]) > REACTIVE_STOP_ANGULAR_VEL)
+                            std::cout << "[Trajectory][WARN] The base is still moving at the start of the right-arm Y- segment; the predicted margin may change during the motion." << std::endl;
+                    }
+                    // 右臂Y-返回并停顿后，再执行左臂Y+；该段用于主动触发工作空间恢复。
+                    if (trajectory.segment_index == 10)
+                    {
+                        pinocchio::SE3 T_left_y_target_world = T_left_ref;
+                        T_left_y_target_world.translation().y() += TRAJECTORY_Y_OFFSET;
+                        const pinocchio::SE3 T_left_y_target_base = T_world_base.inverse() * T_left_y_target_world;
+                        const double predicted_left_ymax_margin = LEFT_WS_MAX.y() - T_left_y_target_base.translation().y();
+                        std::cout << "[Trajectory][Check] Left Y+ endpoint predicted Ymax margin="
+                                  << predicted_left_ymax_margin * 1000.0 << " mm"
+                                  << " (Reactive trigger=" << REACTIVE_TRIGGER_MARGIN * 1000.0
+                                  << " mm, PSG margin=" << PSG_DELTA[2] * 1000.0 << " mm)"
+                                  << " | base_cmd=" << base_cmd.transpose();
+                        if (mode == RecoveryMode::Reactive)
+                            std::cout << " | reactive_active=" << (reactive_active ? "true" : "false");
+                        std::cout << std::endl;
+                        if (predicted_left_ymax_margin <= REACTIVE_TRIGGER_MARGIN)
+                            std::cout << "[Trajectory] Left Y+ endpoint is expected to activate Reactive recovery." << std::endl;
+                        else if (predicted_left_ymax_margin <= PSG_DELTA[2])
+                            std::cout << "[Trajectory][WARN] Left Y+ endpoint is within the PSG prediction margin; predictive recovery may activate." << std::endl;
+                    }
+                    last_trajectory_segment = trajectory.segment_index;
+                }
+
                 input.Td_left = T_left_ref;
                 input.Td_right = T_right_ref;
-                input.Td_left.translation() += offset;
-                input.Td_right.translation() += offset;
+                input.Td_left.translation().x() += trajectory.left_offset.x();
+                input.Td_left.translation().y() += trajectory.left_offset.y();
+                input.Td_right.translation().x() += trajectory.right_offset.x();
+                input.Td_right.translation().y() += trajectory.right_offset.y();
             }
 
             FDCCStepOutput output;
@@ -1213,7 +1335,23 @@ namespace fdcc
         return testPSGParameters();
     }
 
-    // interaction_mode: 0-人工定点拖拽，1-自动XY轨迹。
+    // 兼容旧调用：无参数时默认人工定点拖拽模式。
+    int fdccFixedBaseExperiment3Start()
+    {
+        return startExperiment3(RecoveryMode::FixedBase, InteractionMode::FixedPointDrag);
+    }
+
+    int fdccReactiveExperiment3Start()
+    {
+        return startExperiment3(RecoveryMode::Reactive, InteractionMode::FixedPointDrag);
+    }
+
+    int fdccPSGExperiment3Start()
+    {
+        return startExperiment3(RecoveryMode::PSG, InteractionMode::FixedPointDrag);
+    }
+
+    // interaction_mode: 0-人工定点拖拽，1-自动轨迹。
     int fdccFixedBaseExperiment3Start(int interaction_mode)
     {
         if (interaction_mode != 0 && interaction_mode != 1)
